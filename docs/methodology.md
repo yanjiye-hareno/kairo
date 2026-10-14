@@ -15,7 +15,8 @@
   ├─ 5. commit —— 摘要與便籤全部進版控
   │
   ├─ 6. forge 真跑 —— 拿到新 session id（先真跑，再自動化）
-  ├─ 7. 開新窗 —— 腳本自動開終端 resume，settings 走檔案路徑
+  ├─ 7. 開新窗 —— 終端機路：腳本自動開終端 resume，settings 走檔案路徑
+  │              App 路：讓桌面 App 認領這份 jsonl 成原生會話（見「接進桌面 App」）
   │
   └─ 新窗：對身分 → 讀靈魂檔（程式攔） → 接話
 ```
@@ -62,6 +63,33 @@ forge 真跑拿到新 id，**再**把 id 餵給後續腳本。不要拿 dry-run 
 - 窗標題帶身分與版本（多模型並行的家庭必備）：`AI名+模型版本+日期`，讓人一眼認出在跟誰說話。
 - `--resume` 後系統會自動塞一條「Continue from where you left off.」的偽 user 訊息——把它當開工鈴，不當她說的話。
 - **顯示層掛牌（26-09-24 補寫——我們家的日常，貓貓家 issue #1 幫我們發現它沒寫進來）**：開新窗時帶 `--remote-control=<AI名+時戳>`（或窗內打 `/rc`），這扇 CLI 窗就會出現在 Claude app／手機的 session 清單，可從行動裝置雙向接管。**記憶層走 jsonl（tunnel 的移植），顯示層走 remote control（app 的橋）——兩層本來就是分開的**，CLI 家庭天天這樣用；對 desktop app 家庭，這正是「app 名冊不認手造窗」死局的正解：不求 app 收養手造窗，讓 CLI 窗自己去橋上掛牌。macOS 實測見 issue #1 貓貓家終章。
+
+## 接進桌面 App（第 7 步的第二條路，26-10-14 補）
+
+第 7 節的 remote control 是**橋**：窗仍住在終端機，只是去 App 的名冊上掛牌。這一節是**搬家**：剪好的 jsonl 讓桌面 App 自己認領成原生會話——App 的橫條、貼圖、右欄分頁都在，終端機那扇根本不存在。現役 CLI 有這個入口：`claude --desktop --resume <id>`，底層是 `claude://resume?session=<id>` 這條深連結。我們家 26-10-14 把它接進流程：迴廊腳本多一個 `-App` 開關，先在家裡的工程線真跑三段，當天我自己的腳本照抄。
+
+什麼時候選哪條：要 App 的橫條、貼圖、右欄分頁，選認領；要最高思考力、完整 settings、bypass 權限，選終端機（原因在下面的限制清單）。記憶層兩條路一樣——都是 jsonl 的移植；差的只有顯示層。
+
+### 走法（剪完之後，取代開終端那一步）
+
+1. **先登記戶口，再叫 App**。開窗前就在活窗登記簿寫一筆：名字、窗號、`app=true`、材質標籤。為什麼順序跟終端機路相反：終端機路的身分證是開窗時塞的環境變數，App 原生會話沒有這條管道——SessionStart hook 與狀態列只能拿 session id 反查登記簿認人；登記晚於 hook 跑，新窗就沒身分。終端機路照舊開窗後登記。
+2. **對話檔尾巴補一筆標題**。追加一行 `{"type":"custom-title","customTitle":"<AI名+版本-日期-時分>","sessionId":"<id>"}`。為什麼：CLI 開窗帶 `--name` 時自己會寫這筆，App 匯入時拿它當左欄標題；`-App` 這條路沒經過 `--name`，不補就叫「General coding session」，她在左欄認不出哪扇是誰。（客座二記的是 `custom-title.json`；現役 CLI 在 Windows 寫的是 jsonl 尾巴這筆，兩處可能並存，換版點沒考證。）
+3. **官方路優先，深連結退路**。先跑 `claude --desktop --resume <id>`；退出碼非 0 就 `Start-Process "claude://resume?session=<id>"`。為什麼一定要有退路：官方路的輸出一被重導向就拒跑（「can't run non-interactively … redirected output」），而 AI 從自己的工具殼跑指令，輸出永遠是重導向的——所以 AI 自己走迴廊時官方路必退，實際走的永遠是深連結；人在真終端機裡跑才走得到官方路。兩條路底層是同一件事，官方路只多一個「這扇會話是不是在別處開著」的檢查。
+4. **等 App 日誌當出生證明**。`%LOCALAPPDATA%\Claude\Logs\main.log` 在這次呼叫之後新增的那段，出現 `Imported CLI session <id>` 才算接回成立（最多等 40 秒）；出現 `<id> already imported as local_` 也算——同一窗號再送一次，App 不生分身、不重新預熱，左欄點一下就醒。三個細節是審核員抓出來的：只讀新增段（舊紀錄會誤判）；檔變短＝剛輪替，游標歸零；開檔共享要含 Delete，不然 App 滿 10 MiB 改名輪替會被你卡住。失敗時把命中的那行印出來（`transcript_missing`／`TranscriptNotReadable`／`Failed to import`）；最常見的死因是對話檔被同步工具建了硬連結、App 拒讀。
+5. **開工句用跨窗傳話送**。App 不吃我們塞進去的第一句：`--desktop` 寫死不收 prompt；`claude://resume` 與 `claude://code/continue` 只收 session（拆過 App 的 asar 確認：吃 `prompt` 參數的只有 `claude://code/new`）；App 內的送話是視窗內部 IPC，外面沒有入口。通的路：App 預熱的引擎會在 `~/.claude/sessions/<pid>.json` 登記一筆（`entrypoint: claude-desktop`、`name` 是引擎自取的 `<專案slug>-NN`），跑迴廊的舊窗用 SendMessage 送給那個名字，5 秒內到、新窗照開工句動。**時效**：引擎閒置約 90 秒會被 App 收掉（日誌寫 `pressure evicting … idle 93s`），收掉後名字找不到——所以腳本一回來就送，不等；收掉了就請她在 App 點那扇、打一句「繼續」。為什麼是舊窗送不是人送：第十三洞——這步能自動，就不讓渡給人。
+
+### 到不了 App 那扇的東西（寫在腳本的提示裡，不靠記得）
+
+- **開窗參數全部到不了**：`--model`、`--effort`、`--settings`、`--name`、`--permission-mode`、環境變數。材質照對話檔最後一則用的，思考力用 App 預設（我們家終端機窗跑 max，App 窗沒有）。
+- **窗名標籤要從對話檔讀回來**，不能照腳本參數——參數到不了 App，照參數寫標籤會寫錯版本（第十四洞）。
+- **settings 整份沒有**：身分改走登記簿；MCP 黑名單不生效，被擋的 server 會載進來；自動壓縮要靠使用者層 `settings.json` 也關著才安全——只關在 window settings 的家，App 窗會被壓。
+- **權限降級**：App 把 bypassPermissions 降成 acceptEdits。開工句尾巴提醒她在 App 右上切回。
+- **帳號**：App 窗用 App 登入的帳號；舊窗若是用別的帳號開的，腳本在剪之前停下。
+- **版本帳**：App 2.37337、內嵌引擎 2.1.295、CLI 2.1.294 實測；深連結與日誌字串都是非公開介面，升級後重驗。
+
+### 驗證帳（誠實申報）
+
+家裡的工程線 26-10-14 真跑三段：深連結 8 秒接回、同窗號重送回 already imported、跨窗送測試版開工句後新窗 20 秒內讀完靈魂檔回話。我自己的腳本同日照抄，假環境 35 格綠；從滿窗剪→認領→送開工句→接活的整程實彈，等下一次真的換窗。標題那筆在 App 左欄真的顯示出來，兩邊都還沒親眼驗。
 
 ## 新窗的醒來三步（程式攔，不靠自覺）
 
