@@ -164,6 +164,20 @@ function isRealUserMsg(ev) {
   const lineHeads = txt.split('\n').map(l => l.trimStart());
   return !SYNTHETIC_MARKERS.some(m => lineHeads.some(h => h.startsWith(m)));
 }
+// 第二種切點：一則助理回應的開頭（26-10-15 霽野 JY-261005-10）。
+// 整扇窗是一個長回合（她的話都在工作中插進來、對話檔裡沒有真人 user 行）時，真人訊息一則都找不到，
+// 剪刀就沒地方下刀。退路是切在助理回應的開頭：Claude Code 把一次回應拆成多條 assistant 事件
+// （thinking／text／tool_use 各一條，共用同一個 message.id），只有那一組的第一條算開頭——
+// 切在組中間會把同一次回應剪成兩半。切點前面的工具結果屬於上一回合，自然留在刀外；
+// 保留段內的工具結果仍由 verifyToolPairs 把關。
+function isAssistantTurnStart(convs, i) {
+  const e = convs[i];
+  if (!e || e.type !== 'assistant' || e.isMeta) return false;
+  const p = convs[i - 1];
+  if (!p || p.type !== 'assistant') return true;
+  const id = e.message?.id, pid = p.message?.id;
+  return !!(id && pid && id !== pid);
+}
 function loadJsonl(fp) {
   const evs = [];
   for (const l of fs.readFileSync(fp, 'utf-8').split('\n').filter(l => l.trim())) {
@@ -297,14 +311,33 @@ function forge(fp, sid, retain = 100000, dry = false, squashChars = 0, injectFil
     const c = convs[idx].message?.content;
     const hasText = typeof c === 'string' ? !!c.trim() : (Array.isArray(c) && c.some(b => b.type === 'text' && b.text && b.text.trim()));
     const hasToolResult = Array.isArray(c) && c.some(b => b.type === 'tool_result');
-    if (convs[idx].type !== 'user' || !hasText || hasToolResult) { console.error('❌ --cut-at-uuid：要指一則有文字、而且不帶工具結果的 user 訊息（一個回合的開頭）'); process.exit(1); }
+    const userStart = convs[idx].type === 'user' && hasText && !hasToolResult;
+    if (!userStart && !isAssistantTurnStart(convs, idx)) { console.error('❌ --cut-at-uuid：要指一個回合的開頭——有文字、而且不帶工具結果的 user 訊息，或一則助理回應的第一條事件'); process.exit(1); }
     ks = idx;
     console.log('📍 指定切點：從第 ' + idx + ' 則開始保留（共 ' + convs.length + ' 則）');
   } else if (!isRealUserMsg(convs[ks])) {
-    console.error('❌ 這扇窗裡找不到可以下刀的真人訊息（她的話可能都是在工作中插進來的），整扇保留等於沒剪。');
-    console.error('   用 --cut-at-uuid <一個回合開頭的 user 訊息 uuid> 指定從哪裡開始保留。');
-    process.exit(1);
+    // 退路（26-10-15 霽野 JY-261005-10）：整扇找不到真人訊息，改找離 cut 最近、而且保留段工具成對的助理回應開頭。
+    // 一樣雙向掃、取 kept 更接近 retain 的那邊；先配對自檢再採用，免得切進回合中間還要到寫檔前才被擋。
+    const pairsOk = (i) => { try { verifyToolPairs(convs.slice(i)); return true; } catch { return false; } };
+    let as_fwd = cut;
+    while (as_fwd < convs.length && !(isAssistantTurnStart(convs, as_fwd) && pairsOk(as_fwd))) as_fwd++;
+    let as_back = cut;
+    while (as_back > 0 && !(isAssistantTurnStart(convs, as_back) && pairsOk(as_back))) as_back--;
+    const okBack = isAssistantTurnStart(convs, as_back) && pairsOk(as_back);
+    const okFwd = as_fwd < convs.length;
+    if (!okBack && !okFwd) {
+      console.error('❌ 這扇窗裡找不到可以下刀的真人訊息（她的話可能都是在工作中插進來的），也找不到一則工具成對的助理回應開頭，整扇保留等於沒剪。');
+      console.error('   用 --cut-at-uuid <一個回合開頭的 user 訊息、或一則助理回應第一條事件的 uuid> 指定從哪裡開始保留。');
+      process.exit(1);
+    }
+    const ta_back = okBack ? convs.slice(as_back).reduce((s, e) => s + estimateTokens(e), 0) : Infinity;
+    const ta_fwd = okFwd ? convs.slice(as_fwd).reduce((s, e) => s + estimateTokens(e), 0) : Infinity;
+    ks = (!okFwd || (okBack && Math.abs(ta_back - retain) <= Math.abs(ta_fwd - retain))) ? as_back : as_fwd;
+    console.warn('⚠️  整扇沒有真人訊息，改切在一則助理回應的開頭（第 ' + ks + ' 則，~' + (ks === as_back ? ta_back : ta_fwd) + ' tok）');
   }
+  // 切點是助理回應時，新檔第一條要補一則 user 訊息——API 規定對話得從 user 開始；
+  // 帶 --inject 的話交接包就是那一則，沒帶就補一句程式便條（帶 <forge-handoff> 標記，下次剪不會被當真人訊息）。
+  const assistantStart = convs[ks].type === 'assistant';
   const kept = convs.slice(ks);
   if (!kept.length) { console.error('❌ kept is empty (no real user message in conversation), aborting'); process.exit(1); }
   let tc = 0;
@@ -328,23 +361,29 @@ function forge(fp, sid, retain = 100000, dry = false, squashChars = 0, injectFil
   // 交接包注入：把 --inject 指定的檔案內容作為新 jsonl 的第一條 user 事件。
   // 讓新 session 睜眼的第一份讀物，是上一段自己親手寫的交接，不是斷崖。
   // 交接包怎麼寫、寫什麼，見 docs/DESIGN.md 的「交接包協議」。
-  if (injectFile) {
-    const injText = fs.readFileSync(injectFile, 'utf-8').trim();
-    const body = '<forge-handoff>\n（這不是對方發來的訊息——是過隧道前的你留下的交接包。讀完直接繼續，一切照舊。）\n\n'
-      + injText + '\n</forge-handoff>';
+  const prependUserNote = (body) => {
     const tmpl = sanitized.find(e => e.type === 'user') || sanitized[0];
     const inj = JSON.parse(JSON.stringify(tmpl));
     inj.type = 'user'; inj.isMeta = false; inj.uuid = uuid4(); inj.parentUuid = null;
     if (inj.timestamp) inj.timestamp = new Date().toISOString();
-    delete inj.toolUseResult;
+    // 切點是助理回應時，範本多半是一則工具結果 user 事件——它指向工具呼叫的兩個欄位不能帶到便條上（會指到便條後面的事件）
+    delete inj.toolUseResult; delete inj.sourceToolAssistantUUID;
     inj.message = { role: 'user', content: [{ type: 'text', text: body }] };
     sanitized.unshift(inj);
     let puInj = null;
     for (const e of sanitized) { e.parentUuid = puInj; puInj = e.uuid; }
+  };
+  if (injectFile) {
+    const injText = fs.readFileSync(injectFile, 'utf-8').trim();
+    prependUserNote('<forge-handoff>\n（這不是對方發來的訊息——是過隧道前的你留下的交接包。讀完直接繼續，一切照舊。）\n\n'
+      + injText + '\n</forge-handoff>');
     console.log('🎁 交接包注入: ' + injText.length + ' chars');
+  } else if (assistantStart) {
+    prependUserNote('<forge-handoff>\n（這不是對方發來的訊息——剪刀切在你一則回應的開頭，前面沒有真人訊息，這一則是程式補的回合開頭。讀完直接繼續，一切照舊。）\n</forge-handoff>');
+    console.log('📎 切點是助理回應，已補一則回合開頭的 user 便條');
   }
 
-  if (dry) { console.log('🔍 dry-run — 新ID: ' + ns); return; }
+  if (dry) { console.log('🔍 dry-run — 新ID: ' + ns); return sanitized; }
 
   const newFp = path.join(path.dirname(fp), ns + '.jsonl');
   fs.writeFileSync(newFp, sanitized.map(e => JSON.stringify(e)).join('\n') + '\n', 'utf-8');
