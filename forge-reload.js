@@ -152,7 +152,8 @@ function estimateTokens(ev) {
 // 判定是行首錨定（26-10-07 改）：標記只在「某行行首（容前置空白）」命中才算系統訊息——
 // 全文 includes 會把「引用系統句來討論的真人訊息」整則誤殺，保留段被推離預期（澄衡 26-10-05 #13）。
 // 真人引用幾乎都在句中；系統注入塊的識別串都在行首。誤差兩側的代價都只是切點偏移，precision 優先。
-let SYNTHETIC_MARKERS = ['<forge-handoff>', '[forge交接]'];
+// <cross-session-message>：隊友從別扇窗送來的話（26-10-15 補）——會帶進新窗，但不當切點；新窗第一幕該是她說的話。
+let SYNTHETIC_MARKERS = ['<forge-handoff>', '[forge交接]', '<cross-session-message'];
 function isRealUserMsg(ev) {
   if (ev.type !== 'user' || ev.isMeta) return false;
   const c = ev.message?.content;
@@ -184,6 +185,65 @@ function loadJsonl(fp) {
     try { evs.push(JSON.parse(l)); } catch {}
   }
   return evs;
+}
+// 她在工作中插進來的話（26-10-15 霽野 JY-261005-03）。
+// Claude Code 把插話先記成 queue-operation 行（enqueue 帶 content、dequeue 空）。窗閒著時插的，出隊後會再以
+// user 行落檔（promptSource: queued），剪刀本來就帶得走；工具跑到一半插的，對話檔裡只有那條 queue-operation、
+// 沒有 user 行——剪刀只帶 user／assistant 兩種行，她的原話就留在舊稿（26-09-01 承曦實測：一晚四句整句蒸發）。
+// 這裡把後者補成 user 訊息帶過去：
+// - 同一段文字後面已經以 user 行落檔的不補，免得她的話在新窗出現兩次
+// - 擺在它之後第一個回合邊界之前：跳過緊接的工具結果、跳過同一次回應（同 message.id）的後續事件，
+//   工具呼叫與結果仍然相鄰，補上的那則前面是完整的回合，所以也能當切點
+// - <task-notification> 這類背景工作通知不補：新窗裡那個工作已經不存在，帶過去只會誤導
+// - uuid 由 sessionId＋時間＋內容算出（固定值），同一扇窗每次乾跑都一樣，可以拿來 --cut-at-uuid
+const QUEUED_SKIP_HEADS = ['<task-notification>'];
+function queuedUuid(ev) {
+  const h = crypto.createHash('sha1').update(String(ev.sessionId) + '|' + String(ev.timestamp) + '|' + String(ev.content)).digest('hex');
+  return h.slice(0, 8) + '-' + h.slice(8, 12) + '-4' + h.slice(13, 16) + '-a' + h.slice(17, 20) + '-' + h.slice(20, 32);
+}
+function userText(ev) {
+  const c = ev.message?.content;
+  if (typeof c === 'string') return c;
+  if (Array.isArray(c)) return c.filter(b => b.type === 'text' && b.text).map(b => b.text).join('');
+  return '';
+}
+function mergeQueuedPrompts(all) {
+  const landed = new Set();
+  for (const e of all) if (e.type === 'user') { const t = userText(e).trim(); if (t) landed.add(t); }
+  const isToolResult = (e) => e.type === 'user' && Array.isArray(e.message?.content) && e.message.content.some(b => b.type === 'tool_result');
+  const sameResponse = (e, p) => e.type === 'assistant' && p && p.type === 'assistant' && !!e.message?.id && e.message.id === p.message?.id;
+  const convs = [];
+  const queued = [];
+  const pending = [];
+  const flush = (boundaryEv) => {
+    for (const q of pending) {
+      const tmpl = (boundaryEv && boundaryEv.type === 'user' ? boundaryEv : null) || all.find(e => e.type === 'user') || {};
+      const ev = JSON.parse(JSON.stringify(tmpl));
+      delete ev.toolUseResult; delete ev.sourceToolAssistantUUID; delete ev.isMeta;
+      ev.type = 'user'; ev.uuid = queuedUuid(q); ev.parentUuid = null;
+      ev.timestamp = q.timestamp; ev.sessionId = q.sessionId;
+      ev.promptSource = 'queued'; ev.forgeQueued = true;
+      ev.message = { role: 'user', content: q.content };
+      convs.push(ev); queued.push(ev);
+    }
+    pending.length = 0;
+  };
+  for (const e of all) {
+    if (e.type === 'queue-operation') {
+      if (e.operation !== 'enqueue' || typeof e.content !== 'string' || !e.content.trim()) continue;
+      const head = e.content.trimStart();
+      if (QUEUED_SKIP_HEADS.some(m => head.startsWith(m))) continue;
+      if (head.startsWith('/')) continue; // 斜線指令出隊後會展開成 <command-name> 那則 user 行落檔，原句字面對不上但沒有漏
+      if (landed.has(e.content.trim())) continue;
+      pending.push(e);
+      continue;
+    }
+    if (e.type !== 'user' && e.type !== 'assistant') continue;
+    if (pending.length && !isToolResult(e) && !sameResponse(e, convs[convs.length - 1])) flush(e);
+    convs.push(e);
+  }
+  flush(null);
+  return { convs, queued };
 }
 
 // ~/.claude/projects/ 下每個子目錄對應一個工作目錄（路徑轉成的 slug），session 按 <sid>.jsonl 存放
@@ -267,8 +327,9 @@ function recordHistory(oldSid, newSid) {
 function forge(fp, sid, retain = 100000, dry = false, squashChars = 0, injectFile = null, cutUuid = null) {
   console.log('📖 session: ' + sid);
   const all = loadJsonl(fp);
-  const convs = all.filter(e => e.type === 'user' || e.type === 'assistant');
-  console.log('   事件: ' + all.length + ' 總 / ' + convs.length + ' 對話');
+  const { convs, queued } = mergeQueuedPrompts(all);
+  console.log('   事件: ' + all.length + ' 總 / ' + convs.length + ' 對話' + (queued.length ? '（含補回的插話 ' + queued.length + ' 則）' : ''));
+  for (const q of queued) console.log('   💬 插話補回 第 ' + convs.indexOf(q) + ' 則 ' + q.uuid + '：' + userText(q).replace(/\s+/g, ' ').slice(0, 40));
   if (squashChars > 0) squashToolOutputs(convs, squashChars); // 必須先於 token 估算
   // 反向累加找 cut：acc 首次超過 retain 的位置
   let acc = 0, cut = 0;
@@ -440,4 +501,4 @@ if (require.main === module) {
   console.log('⚙️  retain: ' + ret + (squash ? ' | squash-tools: ' + squash : '') + (inject ? ' | inject: ' + inject : '') + (dry ? ' | DRY RUN' : '') + '\n');
   forge(fp, sid, ret, dry, squash, inject, cutUuid);
 }
-module.exports = { sanitizeEvent, forge, truncMid, squashToolOutputs, estimateTokens, verifyToolPairs };
+module.exports = { sanitizeEvent, forge, truncMid, squashToolOutputs, estimateTokens, verifyToolPairs, mergeQueuedPrompts, queuedUuid };
