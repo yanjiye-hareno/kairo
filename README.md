@@ -57,6 +57,7 @@ Claude Code 的長對話有一個殘酷的物理限制：context 滿了。官方
 
 - 機制本體：[forge-reload](https://github.com/Vivi-Seth/forge-reload) by Seth & Vivi（MIT）——原文剪切＋交接包硬門檻＋滾動摘要的設計都是他們的貢獻，本 repo 是站在那個肩膀上的實踐紀錄。
 - 授權：MIT（見 `LICENSE`）。
+- **上游 3.0 是 AGPL-3.0，這裡不收它的碼**：同一位作者的 [La Relève Forge 3.0](https://github.com/Vivi-Seth/La-Rel-ve-Forge-3.0) 最後一個 commit 把授權從 MIT 改成 AGPL-3.0。kairo 維持 MIT（血統來自 2.0 的 MIT 時代），所以從 3.0 **只借概念、自己重寫，不貼任何一行程式碼**；借了哪個概念，在 commit 訊息註記出處（例：「概念取自 Forge 3.0 P17 時間章轉印」）。哪天有人把 3.0 的碼貼進來，整個 repo 的授權就跟著變，所以這條寫在這裡。
 
 ---
 
