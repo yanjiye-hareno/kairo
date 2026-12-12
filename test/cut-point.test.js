@@ -41,6 +41,9 @@ const cases = [
     rows: [user('u0', 'hi'), asst('a0', [txt('x')]), user('u1', 'go'), asst('a1', [txt('done')])] },
   { name: '切點指到助理回應的中間（同一次回應的第二條）', cut: 'a0b', expect: 'fail',
     rows: [user('u0', 'hi'), asstm('a0', 'm1', [txt('x')]), asstm('a0b', 'm1', [use('t0')]), user('r0', [res('t0')]), asst('a1', [txt('done')])] },
+  // 一次回應叫兩個工具時，對話檔是「呼叫、結果、呼叫、結果」交錯寫的：第二個呼叫前面是 user（工具結果），但它還是同一次回應的中間
+  { name: '切點指到助理回應的中間（交錯寫的第二個工具呼叫）', cut: 'a0c', expect: 'fail',
+    rows: [user('u0', 'hi'), asstm('a0', 'm1', [use('t0')]), user('r0', [res('t0')]), asstm('a0c', 'm1', [use('t1')]), user('r1', [res('t1')]), asst('a1', [txt('done')])] },
   { name: '切點的 uuid 不存在', cut: 'nope', expect: 'fail',
     rows: [user('u0', 'hi'), asst('a0', [txt('x')])] },
   { name: '不指定、有真人訊息', cut: null, expect: 'ok',

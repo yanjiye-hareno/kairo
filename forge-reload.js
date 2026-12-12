@@ -2,9 +2,9 @@
 /**
  * forge-reload — Claude Code 長對話無感續接
  *
- * 原理：把當前 session 的 jsonl 尾部（最近 ~N tokens 的對話原文，含 thinking blocks）
+ * 原理：把當前 session 的 jsonl 尾部（最近 ~N tokens 的對話原文；thinking blocks 一起帶，但不算進 N）
  * 搬進一個新 session 檔案，重建事件鏈，然後 `claude --resume <新ID>` 無縫接上。
- * 不是摘要，是原文。
+ * 不是摘要，是原文。N 是 --retain，估算方式見 estimateTokens 上面的說明。
  *
  * ⚠️ 軍規第一條：先備份，再 forge。
  *    這是社群 hack 而非官方功能，依賴 Claude Code 當前的 jsonl 儲存格式，
@@ -62,6 +62,10 @@ function squashToolOutputs(convs, cap) {
               const origBytes = Math.round(inner.source.data.length * 0.75);
               nBlocks++; saved += inner.source.data.length;
               b.content[j] = { type: 'text', text: '[歷史圖片（工具輸出） · ' + (inner.source.media_type || 'image') + ' · 約 ' + origBytes + ' bytes · forge squash]' };
+            } else if (isB64Document(inner) && inner.source.data.length > cap) {
+              // PDF 這類文件比照圖片（26-12-12 承曦）
+              nBlocks++; saved += inner.source.data.length;
+              b.content[j] = b64Placeholder(inner, '（工具輸出）', 'forge squash');
             }
           }
         }
@@ -76,7 +80,7 @@ function squashToolOutputs(convs, cap) {
   return { nBlocks, saved };
 }
 
-// 把 image block 整體替換成 text 佔位符，避免 base64 撐爆新檔案
+// 把 image block 整體替換成 text 佔位符，避免 base64 撐爆新檔案；PDF 這類 document 區塊比照（26-12-12 承曦）
 function sanitizeEvent(ev) {
   const copy = JSON.parse(JSON.stringify(ev));
   const blocks = copy.message?.content;
@@ -89,8 +93,10 @@ function sanitizeEvent(ev) {
           type: 'text',
           text: '[歷史圖片 · ' + (b.source.media_type || 'image') + ' · 約 ' + origBytes + ' bytes · forge 時清理 base64]'
         };
+      } else if (isB64Document(b)) {
+        blocks[i] = b64Placeholder(b, '', 'forge 時清理 base64');
       }
-      // tool_result 內嵌 image（Read 圖片檔案的產物）——同樣替換，否則 base64 原樣沉進新 jsonl
+      // tool_result 內嵌 image（Read 圖片檔案的產物）——同樣替換，否則 base64 原樣沉進新 jsonl；內嵌的文件（Read PDF 的產物）比照
       if (b.type === 'tool_result' && Array.isArray(b.content)) {
         for (let j = 0; j < b.content.length; j++) {
           const inner = b.content[j];
@@ -100,6 +106,8 @@ function sanitizeEvent(ev) {
               type: 'text',
               text: '[歷史圖片（工具輸出） · ' + (inner.source.media_type || 'image') + ' · 約 ' + origBytes + ' bytes · forge 時清理 base64]'
             };
+          } else if (isB64Document(inner)) {
+            b.content[j] = b64Placeholder(inner, '（工具輸出）', 'forge 時清理 base64');
           }
         }
       }
@@ -109,41 +117,61 @@ function sanitizeEvent(ev) {
 }
 
 const IMAGE_TOK_EST = 2000;
+// PDF 這類文件（document 區塊，帶 base64）比照圖片：每份記固定量，不照 base64 的字數算。
+// 照字數算的話，一份幾百 KB 的 PDF 會估成幾十萬 token，單獨一則就撐出切點死區（26-12-12 承曦；複審實例：一則估成 41 萬、retain 5 萬只留 0.24 倍）。
+// 寫新檔時 base64 會換成一行佔位文字（見 sanitizeEvent），帶到新窗的只剩那一行；固定量跟圖片一樣是保守的留位。
+const DOCUMENT_TOK_EST = 2000;
 const EVENT_OVERHEAD_TOK = 25;
-// 只估算真正進 context 的內容（text/thinking/tool_use input/tool_result 文字），
+// 帶 base64 內容的文件區塊（純文字來源的 document 照文字算，不在此列）
+const isB64Document = (b) => !!b && b.type === 'document' && b.source?.type === 'base64' && !!b.source?.data;
+function b64Placeholder(b, where, tail) {
+  const origBytes = Math.round(b.source.data.length * 0.75);
+  const kind = b.type === 'document' ? '歷史文件' : '歷史圖片';
+  const mt = b.source.media_type || (b.type === 'document' ? 'document' : 'image');
+  return { type: 'text', text: '[' + kind + where + ' · ' + mt + ' · 約 ' + origBytes + ' bytes · ' + tail + ']' };
+}
+// 字數換 token 的係數：2026-12 用 Claude 5 系列的實際用量量的。
+// 量法：同一扇窗前後兩次呼叫的實際輸入量差，對上中間新加進去的文字與工具內容（26 個對話檔、4,172 段），
+// 擬合出中日韓每字約 1.2 token、其他字每 1.7～1.9 個一個 token。換了模型或 tokenizer 要重量：
+// 係數偏低時，同一個 retain 帶過去的實際量會比數字多，新窗一開就比預期滿。
+const CJK_TOK_PER_CHAR = 1.2;
+const OTHER_CHARS_PER_TOK = 1.8;
+// 只估算真正進 context 的內容（text／tool_use input／tool_result 文字），
 // 不算 jsonl 元資料（uuid/parentUuid/timestamp/cwd 等——這些不進模型 context）。
-// 校準：CJK ≈ 1 tok/字，ASCII ≈ 3.8 char/tok（用真實 session 實測擬合）。
-// 曾經的 bug：按整條事件的 JSON 長度估算會把元資料全算進去 → 虛高 2~4x
-// → 選 retain=100k 實際只接上 ~50k。現在版：選多少 ≈ 接上多少。
+// thinking 區塊照樣帶進新窗，但不算進估算：量過 61 扇剪出來的新窗，第一次呼叫的實際輸入量
+// ≈ 開窗底量＋不含 thinking 的內容，跟帶過去的 thinking 字數幾乎無關。算進去的話，thinking 多的窗
+// 會切得太後面，帶過去的對話比 retain 少一大截。
+// 照這套算，retain ≈ 帶過去的對話實際佔的 token（不含開窗底量與交接包）。
 function estimateTokens(ev) {
   const c = ev.message?.content;
   let txt = '';
-  let images = 0;
+  let images = 0, docs = 0;
   if (typeof c === 'string') txt = c;
   else if (Array.isArray(c)) {
     for (const b of c) {
       if (b.type === 'text') txt += b.text || '';
-      else if (b.type === 'thinking') txt += b.thinking || '';
       else if (b.type === 'tool_use') txt += JSON.stringify(b.input || {});
       else if (b.type === 'tool_result') {
         // tool_result 內嵌 image 若按文字長度計，300KB base64 ≈ +80k tok 虛高
-        // → 單 turn 撐出 boundary 死區。實際模型只花 ~IMAGE_TOK_EST，照頂層 image 同樣記。
+        // → 單 turn 撐出 boundary 死區。實際模型只花 ~IMAGE_TOK_EST，照頂層 image 同樣記。內嵌的 PDF 文件比照。
         const c2 = b.content;
         if (typeof c2 === 'string') txt += c2;
         else if (Array.isArray(c2)) {
           for (const inner of c2) {
             if (inner && inner.type === 'image' && inner.source?.data) images++;
+            else if (isB64Document(inner)) docs++;
             else if (inner && inner.type === 'text') txt += inner.text || '';
             else txt += JSON.stringify(inner || {});
           }
         } else txt += JSON.stringify(c2 || '');
       }
       else if (b.type === 'image' && b.source?.data) images++;
+      else if (isB64Document(b)) docs++;
     }
   }
   let cjk = 0, other = 0;
   for (let i = 0; i < txt.length; i++) { if (txt.charCodeAt(i) > 0x2E80) cjk++; else other++; }
-  return Math.ceil(cjk + other / 3.8) + images * IMAGE_TOK_EST + EVENT_OVERHEAD_TOK;
+  return Math.ceil(cjk * CJK_TOK_PER_CHAR + other / OTHER_CHARS_PER_TOK) + images * IMAGE_TOK_EST + docs * DOCUMENT_TOK_EST + EVENT_OVERHEAD_TOK;
 }
 
 // 切點黑名單：系統偽裝成 user 的內部訊息（保活心跳、注入塊、上一次的交接包……）
@@ -154,6 +182,9 @@ function estimateTokens(ev) {
 // 真人引用幾乎都在句中；系統注入塊的識別串都在行首。誤差兩側的代價都只是切點偏移，precision 優先。
 // <cross-session-message>：隊友從別扇窗送來的話（26-10-15 補）——會帶進新窗，但不當切點；新窗第一幕該是她說的話。
 let SYNTHETIC_MARKERS = ['<forge-handoff>', '[forge交接]', '<cross-session-message'];
+// 給在程式裡呼叫 forge() 的人（測試、乾跑比對）設黑名單，效果同命令列的 --skip-markers；set 是整份換掉
+function getSkipMarkers() { return SYNTHETIC_MARKERS.slice(); }
+function setSkipMarkers(list) { SYNTHETIC_MARKERS = list.slice(); }
 function isRealUserMsg(ev) {
   if (ev.type !== 'user' || ev.isMeta) return false;
   const c = ev.message?.content;
@@ -171,14 +202,48 @@ function isRealUserMsg(ev) {
 // （thinking／text／tool_use 各一條，共用同一個 message.id），只有那一組的第一條算開頭——
 // 切在組中間會把同一次回應剪成兩半。切點前面的工具結果屬於上一回合，自然留在刀外；
 // 保留段內的工具結果仍由 verifyToolPairs 把關。
+// 一次回應叫好幾個工具時，對話檔是「工具呼叫、結果、工具呼叫、結果」交錯寫的：第二個呼叫前面是 user（工具結果），
+// 只看前一則會把它誤認成開頭（26-12-12 承曦；複審在真檔 40 扇裡數到 1,479 則）。所以有 message.id 的，
+// 只有這個 id 在整份對話裡第一次出現的那一則才算開頭；沒有 id 的照舊看前一則。
+// 換切點、整扇沒有真人訊息的退路、--cut-at-uuid 的檢查都用這一個判斷。
+const firstMsgIdx = new WeakMap();
+function firstIndexOfMessageId(convs, id) {
+  let c = firstMsgIdx.get(convs);
+  if (!c || c.n !== convs.length) {
+    const m = new Map();
+    for (let k = 0; k < convs.length; k++) {
+      const x = convs[k] && convs[k].type === 'assistant' ? convs[k].message?.id : null;
+      if (x && !m.has(x)) m.set(x, k);
+    }
+    c = { n: convs.length, m };
+    firstMsgIdx.set(convs, c);
+  }
+  return c.m.get(id);
+}
 function isAssistantTurnStart(convs, i) {
   const e = convs[i];
   if (!e || e.type !== 'assistant' || e.isMeta) return false;
+  const id = e.message?.id;
+  if (id) return firstIndexOfMessageId(convs, id) === i;
   const p = convs[i - 1];
-  if (!p || p.type !== 'assistant') return true;
-  const id = e.message?.id, pid = p.message?.id;
-  return !!(id && pid && id !== pid);
+  return !p || p.type !== 'assistant';
 }
+// 從 cut 往前、往後各找一個「助理回應開頭、而且保留段工具成對」的切點，連同各自留下的估算量。
+// 先配對自檢再採用，免得切進回合中間還要到寫檔前才被擋。找不到的那邊 ok 為 false、留下量記 Infinity。
+function assistantCuts(convs, cut) {
+  const pairsOk = (i) => { try { verifyToolPairs(convs.slice(i)); return true; } catch { return false; } };
+  const sum = (i) => convs.slice(i).reduce((s, e) => s + estimateTokens(e), 0);
+  let as_fwd = cut;
+  while (as_fwd < convs.length && !(isAssistantTurnStart(convs, as_fwd) && pairsOk(as_fwd))) as_fwd++;
+  let as_back = cut;
+  while (as_back > 0 && !(isAssistantTurnStart(convs, as_back) && pairsOk(as_back))) as_back--;
+  const okBack = isAssistantTurnStart(convs, as_back) && pairsOk(as_back);
+  const okFwd = as_fwd < convs.length;
+  return { as_back, as_fwd, okBack, okFwd, ta_back: okBack ? sum(as_back) : Infinity, ta_fwd: okFwd ? sum(as_fwd) : Infinity };
+}
+// 真人訊息切點留下的估算量落在 retain 的這個倍數範圍內（含邊界）就直接用；範圍外才拿助理回應開頭來比（見 forge()）
+const CUT_FIT_LO = 0.5;
+const CUT_FIT_HI = 1.5;
 function loadJsonl(fp) {
   const evs = [];
   for (const l of fs.readFileSync(fp, 'utf-8').split('\n').filter(l => l.trim())) {
@@ -332,8 +397,8 @@ function forge(fp, sid, retain = 100000, dry = false, squashChars = 0, injectFil
   for (const q of queued) console.log('   💬 插話補回 第 ' + convs.indexOf(q) + ' 則 ' + q.uuid + '：' + userText(q).replace(/\s+/g, ' ').slice(0, 40));
   if (squashChars > 0) squashToolOutputs(convs, squashChars); // 必須先於 token 估算
   // 反向累加找 cut：acc 首次超過 retain 的位置
-  let acc = 0, cut = 0;
-  for (let i = convs.length - 1; i >= 0; i--) { acc += estimateTokens(convs[i]); if (acc > retain) { cut = i + 1; break; } }
+  let acc = 0, cut = 0, overRetain = false;
+  for (let i = convs.length - 1; i >= 0; i--) { acc += estimateTokens(convs[i]); if (acc > retain) { cut = i + 1; overRetain = true; break; } }
   // 末 turn 自身就超 retain 時（squash 的末turn保護會造成），cut 會指到陣列外——clamp 回最後一格，
   // 讓掃描從末尾往回找真 user 邊界，而不是踩空。（26-09-08，霽野；實案：隧道收帳大工具塊）
   if (cut >= convs.length) cut = convs.length - 1;
@@ -363,6 +428,7 @@ function forge(fp, sid, retain = 100000, dry = false, squashChars = 0, injectFil
     ks = d_back <= d_fwd ? ks_back : ks_fwd;
   }
   console.log('   候選 boundary: backward ~' + t_back + ' tok vs forward ~' + t_fwd + ' tok (retain=' + retain + ') → 選 ' + (ks === ks_back ? 'backward' : 'forward'));
+  const ks_pick = ks;
   // 指定切點／找不到切點（26-10-05 霽野）：
   // 她的話若都是在工作中插進來的（對話檔裡是 queue-operation，不是 user 行），這扇窗就沒有可以下刀的真人訊息。
   // 這時整扇保留等於沒剪，所以停下來，請用 --cut-at-uuid 指定從哪一則回合開頭的 user 訊息開始保留。
@@ -379,22 +445,52 @@ function forge(fp, sid, retain = 100000, dry = false, squashChars = 0, injectFil
   } else if (!isRealUserMsg(convs[ks])) {
     // 退路（26-10-15 霽野 JY-261005-10）：整扇找不到真人訊息，改找離 cut 最近、而且保留段工具成對的助理回應開頭。
     // 一樣雙向掃、取 kept 更接近 retain 的那邊；先配對自檢再採用，免得切進回合中間還要到寫檔前才被擋。
-    const pairsOk = (i) => { try { verifyToolPairs(convs.slice(i)); return true; } catch { return false; } };
-    let as_fwd = cut;
-    while (as_fwd < convs.length && !(isAssistantTurnStart(convs, as_fwd) && pairsOk(as_fwd))) as_fwd++;
-    let as_back = cut;
-    while (as_back > 0 && !(isAssistantTurnStart(convs, as_back) && pairsOk(as_back))) as_back--;
-    const okBack = isAssistantTurnStart(convs, as_back) && pairsOk(as_back);
-    const okFwd = as_fwd < convs.length;
-    if (!okBack && !okFwd) {
+    const a = assistantCuts(convs, cut);
+    if (!a.okBack && !a.okFwd) {
       console.error('❌ 這扇窗裡找不到可以下刀的真人訊息（她的話可能都是在工作中插進來的），也找不到一則工具成對的助理回應開頭，整扇保留等於沒剪。');
       console.error('   用 --cut-at-uuid <一個回合開頭的 user 訊息、或一則助理回應第一條事件的 uuid> 指定從哪裡開始保留。');
       process.exit(1);
     }
-    const ta_back = okBack ? convs.slice(as_back).reduce((s, e) => s + estimateTokens(e), 0) : Infinity;
-    const ta_fwd = okFwd ? convs.slice(as_fwd).reduce((s, e) => s + estimateTokens(e), 0) : Infinity;
-    ks = (!okFwd || (okBack && Math.abs(ta_back - retain) <= Math.abs(ta_fwd - retain))) ? as_back : as_fwd;
-    console.warn('⚠️  整扇沒有真人訊息，改切在一則助理回應的開頭（第 ' + ks + ' 則，~' + (ks === as_back ? ta_back : ta_fwd) + ' tok）');
+    ks = (!a.okFwd || (a.okBack && Math.abs(a.ta_back - retain) <= Math.abs(a.ta_fwd - retain))) ? a.as_back : a.as_fwd;
+    console.warn('⚠️  整扇沒有真人訊息，改切在一則助理回應的開頭（第 ' + ks + ' 則，~' + (ks === a.as_back ? a.ta_back : a.ta_fwd) + ' tok）');
+  } else {
+    // 真人訊息切點離 retain 太遠（26-12-12 承曦）：留下的量落在 retain 的 CUT_FIT_LO～CUT_FIT_HI 倍之外時，
+    // 把離 cut 最近的兩個助理回應開頭（往前、往後各一，保留段工具成對）也拿來比，取留下的量最接近 retain 的；一樣近時用真人訊息。
+    // 病根：她不在、整扇都是背景通知觸發的回合時，往後找不到真人訊息，往前退到很前面那一則，
+    // 留下的量是 retain 的好幾倍，新窗一開就很滿。範圍內不動，切點跟只看真人訊息時一樣。
+    // 整扇加起來都不到 retain（overRetain 為 false）時也不動：本來就留不滿，照舊從第一則真人訊息留，
+    // 不為了湊近 retain 改切到更前面的助理回應、把新窗開頭換成程式補的便條。
+    const t_user = ks === ks_back ? t_back : t_fwd;
+    if (overRetain && (t_user < retain * CUT_FIT_LO || t_user > retain * CUT_FIT_HI)) {
+      const a = assistantCuts(convs, cut);
+      let best = null, d_best = Math.abs(t_user - retain);
+      if (a.okBack && Math.abs(a.ta_back - retain) < d_best) { best = { ks: a.as_back, t: a.ta_back }; d_best = Math.abs(a.ta_back - retain); }
+      if (a.okFwd && Math.abs(a.ta_fwd - retain) < d_best) { best = { ks: a.as_fwd, t: a.ta_fwd }; d_best = Math.abs(a.ta_fwd - retain); }
+      if (best) {
+        ks = best.ks;
+        console.warn('⚠️  真人訊息切點會留 ~' + t_user + ' tok，在 retain=' + retain + ' 的 ' + CUT_FIT_LO + '～' + CUT_FIT_HI + ' 倍之外，改切在一則助理回應的開頭（第 ' + ks + ' 則，~' + best.t + ' tok）');
+      }
+      // 換過切點還在範圍外：多印一行，指出擋在候選之間最大的那一則（看演練輸出的人才知道為什麼留不準）。
+      // 候選留下的量隨位置遞減；留得比 retain 多的候選裡最後一個、與留得比 retain 少的候選裡第一個，夾住的那一段就是跨不過去的地方。
+      const t_final = best ? best.t : t_user;
+      if (t_final < retain * CUT_FIT_LO || t_final > retain * CUT_FIT_HI) {
+        const cands = [];
+        if (isRealUserMsg(convs[ks_back])) cands.push({ i: ks_back, t: t_back });
+        if (ks_fwd < convs.length) cands.push({ i: ks_fwd, t: t_fwd });
+        if (a.okBack) cands.push({ i: a.as_back, t: a.ta_back });
+        if (a.okFwd) cands.push({ i: a.as_fwd, t: a.ta_fwd });
+        let lo = 0, hi = convs.length;
+        for (const c of cands) { if (c.t > retain) lo = Math.max(lo, c.i); else hi = Math.min(hi, c.i); }
+        let big = -1, bigT = -1;
+        for (let i = lo; i < hi; i++) { const t = estimateTokens(convs[i]); if (t > bigT) { bigT = t; big = i; } }
+        if (big >= 0) console.warn('ℹ️  留下的量仍在 retain 的 ' + CUT_FIT_LO + '～' + CUT_FIT_HI + ' 倍之外：候選切點之間最大的一則是第 ' + big + ' 則（~' + bigT + ' tok），切點跨不過它');
+      }
+    }
+  }
+  // 上面「候選 boundary … → 選 …」那行講的是真人訊息候選；之後又換了切點（助理回應開頭、指定切點）時，補一行講最後切在哪
+  if (ks !== ks_pick) {
+    const kind = (convs[ks].type === 'assistant' ? '助理回應開頭' : isRealUserMsg(convs[ks]) ? '真人訊息' : 'user 訊息') + (cutUuid ? '，指定的' : '');
+    console.log('   最後切在第 ' + ks + ' 則（' + kind + '），留 ' + (convs.length - ks) + ' 則、~' + convs.slice(ks).reduce((s, e) => s + estimateTokens(e), 0) + ' tok');
   }
   // 切點是助理回應時，新檔第一條要補一則 user 訊息——API 規定對話得從 user 開始；
   // 帶 --inject 的話交接包就是那一則，沒帶就補一句程式便條（帶 <forge-handoff> 標記，下次剪不會被當真人訊息）。
@@ -440,7 +536,7 @@ function forge(fp, sid, retain = 100000, dry = false, squashChars = 0, injectFil
       + injText + '\n</forge-handoff>');
     console.log('🎁 交接包注入: ' + injText.length + ' chars');
   } else if (assistantStart) {
-    prependUserNote('<forge-handoff>\n（這不是對方發來的訊息——剪刀切在你一則回應的開頭，前面沒有真人訊息，這一則是程式補的回合開頭。讀完直接繼續，一切照舊。）\n</forge-handoff>');
+    prependUserNote('<forge-handoff>\n（這不是對方發來的訊息——剪刀切在你一則回應的開頭，對話得從 user 開始，所以這一則是程式補的回合開頭。讀完直接繼續，一切照舊。）\n</forge-handoff>');
     console.log('📎 切點是助理回應，已補一則回合開頭的 user 便條');
   }
 
@@ -501,4 +597,5 @@ if (require.main === module) {
   console.log('⚙️  retain: ' + ret + (squash ? ' | squash-tools: ' + squash : '') + (inject ? ' | inject: ' + inject : '') + (dry ? ' | DRY RUN' : '') + '\n');
   forge(fp, sid, ret, dry, squash, inject, cutUuid);
 }
-module.exports = { sanitizeEvent, forge, truncMid, squashToolOutputs, estimateTokens, verifyToolPairs, mergeQueuedPrompts, queuedUuid };
+module.exports = { sanitizeEvent, forge, truncMid, squashToolOutputs, estimateTokens, verifyToolPairs, mergeQueuedPrompts, queuedUuid,
+  isRealUserMsg, isAssistantTurnStart, getSkipMarkers, setSkipMarkers };
